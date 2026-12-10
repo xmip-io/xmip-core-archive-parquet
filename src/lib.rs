@@ -45,6 +45,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// An archive that persists items as Apache Parquet files rooted at a directory.
+#[derive(Debug)]
 pub struct ParquetArchive {
     directory: Directory,
 }
@@ -75,7 +76,9 @@ impl ArchiveStore for ParquetArchive {
         let key = key_of(&item);
         let path = self.directory.path_of(&key)?;
         let batch = to_batch(&item)?;
-        let mut file = Vec::new();
+        // The file holds the bytes as they are, the writer's default being
+        // no compression: sized for them, it grows at most for its framing.
+        let mut file = Vec::with_capacity(item.bytes.len());
         let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None)
             .map_err(ArchiveError::caused_by)?;
         writer.write(&batch).map_err(ArchiveError::caused_by)?;
@@ -150,24 +153,29 @@ fn schema() -> Schema {
     ])
 }
 
-/// One item as a single-row record batch.
+/// One item as a single-row record batch, each column read from the item
+/// where it lies.
 fn to_batch(item: &ArchiveItem) -> Result<RecordBatch, ArchiveError> {
     RecordBatch::try_new(
         Arc::new(schema()),
         vec![
-            Arc::new(StringArray::from(vec![item.data_type.as_str()])),
-            Arc::new(StringArray::from(vec![item.identifier.as_str()])),
-            Arc::new(BinaryArray::from_iter_values([item.bytes.as_slice()])),
-            Arc::new(StringArray::from(vec![metadata::encode(&item.metadata)])),
+            Arc::new(StringArray::from_iter_values([&item.data_type])),
+            Arc::new(StringArray::from_iter_values([&item.identifier])),
+            Arc::new(BinaryArray::from_iter_values([&item.bytes])),
+            Arc::new(StringArray::from_iter_values([metadata::encode(
+                &item.metadata,
+            )])),
         ],
     )
     .map_err(ArchiveError::caused_by)
 }
 
-/// The first row of a batch back into an item.
+/// The first row of a batch back into an item: the text and the bytes the
+/// item keeps copied out of the batch once, the metadata read where it
+/// lies.
 fn from_batch(batch: &RecordBatch, location: &str) -> Result<ArchiveItem, ArchiveError> {
-    let data_type = string_at(batch, 0, location)?;
-    let identifier = string_at(batch, 1, location)?;
+    let data_type = text_at(batch, 0, location)?.to_owned();
+    let identifier = text_at(batch, 1, location)?.to_owned();
     let bytes = batch
         .column(2)
         .as_any()
@@ -175,7 +183,7 @@ fn from_batch(batch: &RecordBatch, location: &str) -> Result<ArchiveItem, Archiv
         .ok_or_else(|| malformed(location, "bytes"))?
         .value(0)
         .to_vec();
-    let metadata = metadata::decode(&string_at(batch, 3, location)?);
+    let metadata = metadata::decode(text_at(batch, 3, location)?);
     Ok(ArchiveItem {
         data_type,
         identifier,
@@ -184,16 +192,19 @@ fn from_batch(batch: &RecordBatch, location: &str) -> Result<ArchiveItem, Archiv
     })
 }
 
-fn string_at(batch: &RecordBatch, column: usize, location: &str) -> Result<String, ArchiveError> {
-    let name = batch.schema().field(column).name().clone();
-    let value = batch
+/// The first row's text in `column`, borrowed from the batch; the column's
+/// name is read only to refuse it.
+fn text_at<'a>(
+    batch: &'a RecordBatch,
+    column: usize,
+    location: &str,
+) -> Result<&'a str, ArchiveError> {
+    let texts = batch
         .column(column)
         .as_any()
         .downcast_ref::<StringArray>()
-        .ok_or_else(|| malformed(location, &name))?
-        .value(0)
-        .to_string();
-    Ok(value)
+        .ok_or_else(|| malformed(location, batch.schema_ref().field(column).name()))?;
+    Ok(texts.value(0))
 }
 
 fn malformed(location: &str, column: &str) -> ArchiveError {
@@ -222,7 +233,10 @@ mod tests {
         let receipt = store.archive(item("json#1")).expect("archive");
         assert!(receipt.location.ends_with(".parquet"));
         let path = root.join("json").join("json_1.parquet");
-        assert!(path.exists(), "the file is on disk");
+        assert!(
+            std::fs::exists(path).expect("the root is readable"),
+            "the file is on disk"
+        );
     }
 
     #[test]
@@ -244,7 +258,10 @@ mod tests {
         let store = ParquetArchive::new(&*root);
         let receipt = store.archive(item("poison-json#3/../x")).expect("archive");
         let path = root.join("json").join("poison-json_3____x.parquet");
-        assert!(path.exists(), "the file is on disk");
+        assert!(
+            std::fs::exists(path).expect("the root is readable"),
+            "the file is on disk"
+        );
         assert!(!receipt.location.contains(".."), "no traversal survives");
     }
 
